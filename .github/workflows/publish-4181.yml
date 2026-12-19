@@ -1,34 +1,86 @@
-name: publish-4181
-
-# 一次性：把 run 44997804420 的发布产物上传到 v4.1.8.1 Release。
-# 产物在 Actions 存储上，普通网络下载不到，只能由 runner 直接推送。
+name: publish-461-verified
 on:
   workflow_dispatch:
-
 permissions:
   contents: write
   actions: read
-
 jobs:
-  publish:
-    name: 上传安装包到 Release
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  verify-upload:
+    if: github.ref == 'refs/heads/release/windows-4.6.1-upload'
+    runs-on: windows-latest
+    timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      ASSET: whale-girl-release-4.1.8.1
-      SOURCE_RUN: '44997804420'
-      TAG: v4.1.8.1
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: 下载该次构建的发布产物
+      - uses: actions/checkout@v4
+        with:
+          path: wg24
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source run and download verified candidate
+        shell: pwsh
         run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$ASSET" --dir dist
-          ls -l dist
-      - name: 上传到 Release
+          $ErrorActionPreference = 'Stop'
+          $sha = '63f33f2dc0b1b8f5a7bc9f3b75d6a9c33ca9ccad'
+          $tagSha = gh api "repos/$env:GH_REPO/git/ref/tags/windows-v4.6.1" --jq .object.sha
+          $run = gh api "repos/$env:GH_REPO/actions/runs/50490593721" | ConvertFrom-Json
+          if ($tagSha -ne $sha -or $run.head_sha -ne $sha -or $run.conclusion -ne 'success' -or $run.head_branch -ne 'windows-v4.6.1') { throw 'Source mismatch' }
+          if ((git -C wg24 rev-parse HEAD:launcher/UpdateManifest.cs) -ne '3ad3bcfc0792eb27b8c983a19bb032cda4b9c91b') { throw 'Legacy manifest source mismatch' }
+          if ((git -C wg24 rev-parse HEAD:launcher/UpdateService.cs) -ne 'dcde8e9b1b03a69c79fb92f74449ae16646d0e72') { throw 'Legacy updater source mismatch' }
+          Copy-Item wg24/scripts/release-461-check release-461-check -Recurse
+          gh run download 50490593721 --name whale-girl-release-windows-4.6.1 --dir release-461-check/assets
+          if ($LASTEXITCODE) { throw 'Candidate download failed' }
+          python -X utf8 release-461-check/verify.py
+          if ($LASTEXITCODE) { throw 'Candidate verification failed' }
+          Get-ChildItem release-461-check/assets/*.exe | ForEach-Object {
+            if ($_.VersionInfo.ProductVersion -notlike '4.6.1*') { throw 'Wrong executable version' }
+            Write-Output "$($_.Name) signature: $((Get-AuthenticodeSignature -LiteralPath $_.FullName).Status)"
+          }
+      - name: Exercise 4.3.1 updater with candidate and isolated network fixture
+        shell: pwsh
         run: |
-          set -euo pipefail
-          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
-      - name: 回读确认
-        run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name)\t\(.size)"'
+          & ./release-461-check/check-431.ps1
+      - name: Cover-install an actual 4.3.1 installation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $old = Join-Path $env:RUNNER_TEMP 'old-release'
+          gh release download windows-v4.3.1 --pattern 'whale-girl-4.3.1-setup.exe' --pattern SHA256SUMS.txt --dir $old
+          if ($LASTEXITCODE) { throw 'Old package unavailable' }
+          $oldExe = Join-Path $old 'whale-girl-4.3.1-setup.exe'
+          $expected = ((Get-Content (Join-Path $old SHA256SUMS.txt)) | Where-Object {$_ -match 'whale-girl-4\.3\.1-setup\.exe$'}) -split '\s+' | Select-Object -First 1
+          if ((Get-FileHash -LiteralPath $oldExe).Hash -ne $expected) { throw 'Old setup hash mismatch' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'Whale 431 upgrade'
+          $installArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS',('/DIR="' + $installDir + '"'))
+          function Install-Release([string]$exe) {
+            $p = Start-Process -FilePath $exe -ArgumentList $installArgs -PassThru
+            if (!$p.WaitForExit(600000)) { $p.Kill(); throw 'Installation timed out' }
+            if ($p.ExitCode -ne 0) { throw "Setup exit $($p.ExitCode)" }
+          }
+          Install-Release $oldExe
+          if ((Get-Content "$installDir/package.json" -Raw | ConvertFrom-Json).version -ne '4.3.1') { throw 'Old version mismatch' }
+          New-Item -ItemType Directory -Path "$installDir/data" -Force | Out-Null
+          Set-Content "$installDir/data/upgrade-keep.txt" -Value 'fixture memory and user data'
+          Set-Content "$installDir/config.json" -Value '{"apiKey":"fixture-upgrade","owner":"fixture"}'
+          $mine = @("$installDir/config.json","$installDir/data/upgrade-keep.txt")
+          $hashes = @($mine | ForEach-Object {(Get-FileHash -LiteralPath $_).Hash})
+          Install-Release (Resolve-Path 'release-461-check/assets/whale-girl-4.6.1-setup.exe').Path
+          if ((Get-Content "$installDir/package.json" -Raw | ConvertFrom-Json).version -ne '4.6.1') { throw 'New version mismatch' }
+          for ($i=0; $i -lt $mine.Count; $i++) {
+            if ((Get-FileHash -LiteralPath $mine[$i]).Hash -ne $hashes[$i]) { throw 'User data changed' }
+          }
+          if (!(Test-Path "$installDir/WhaleLauncher.exe") -or !(Test-Path "$installDir/runtime/node.exe")) { throw 'Missing runtime' }
+          Write-Output 'Actual 4.3.1 -> 4.6.1 installation and preservation OK'
+      - name: Upload verified assets to maintainer draft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = gh api "repos/$env:GH_REPO/releases/tags/windows-v4.6.1" | ConvertFrom-Json
+          if (!$release.draft -or $release.author.login -ne 'whalegirl12' -or $release.assets.Count -ne 0) { throw 'Expected empty maintainer draft' }
+          $files = @(Get-ChildItem release-461-check/assets -File | ForEach-Object {$_.FullName})
+          gh release upload windows-v4.6.1 @files
+          if ($LASTEXITCODE) { throw 'Upload failed' }
+          gh api "repos/$env:GH_REPO/releases/tags/windows-v4.6.1" --jq '.assets[] | [.name,.size,.digest,.state]'
